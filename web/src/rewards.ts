@@ -16,6 +16,8 @@ export interface RewardsStatus {
   lifetime: number;
   owned: string[];
   look: Look;
+  /** Titles this player wrote and bought; equip one with equipItem("title", id). */
+  customTitles: { id: string; text: string }[];
   daily: { date: string; quests: QuestView[] };
   weekly: { week: string; endsAt: number; quests: QuestView[] };
   streak: { current: number; best: number; played: number; playedToday: boolean; milestones: { days: number; pearls: number; items: string[]; reached: boolean; claimed: boolean }[] };
@@ -73,6 +75,11 @@ export async function claimReward(kind: "quest" | "achievement" | "streak", id: 
 
 export async function buyItem(id: string) {
   set(await call("POST", "/api/shop/buy", { id }), false);
+}
+
+/** Buy a custom title with these words (it's equipped straight away). */
+export async function buyCustomTitle(text: string) {
+  set(await call("POST", "/api/shop/custom-title", { text }), false);
 }
 
 export async function equipItem(slot: Slot, id: string) {

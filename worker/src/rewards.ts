@@ -2,14 +2,18 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import {
   ACHIEVEMENTS,
+  CUSTOM_TITLE,
   DEFAULT_LOOK,
   ITEM_BY_ID,
   PEARLS,
   SLOTS,
   STREAK_MILESTONES,
   cleanLook,
+  customTitleProblem,
   dailyQuests,
+  isCustomTitleId,
   ownsItem,
+  tidyCustomTitle,
   weeklyQuests,
 } from "@fathom/shared";
 import type { AchievementStats, Look, QuestMetric, Slot } from "@fathom/shared";
@@ -27,6 +31,8 @@ import { ensureSchema } from "./schema";
  *  - reward_claims:  one row per reward ever paid (its key makes every reward pay once).
  *  - quest_progress: per player, per day ("d:2026-11-05") and per week ("w:2026-11-02"),
  *                    a running count for each quest metric. A few rows per player per day.
+ *  - custom_titles:  titles players wrote themselves (bought for pearls). The id is what
+ *                    gets equipped ("custom:<id>"); the admin can delete rows to take them away.
  *
  * Every payout is three statements in one batch: insert the claim (ignored if that key
  * was already paid), then add the pearls only if the claim row carries this attempt's
@@ -72,6 +78,10 @@ export async function ensureRewards(env: Env) {
     // One row per player per day they played anything (for the days-played rewards).
     env.DB.prepare("CREATE TABLE IF NOT EXISTS play_days (player_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (player_id, day))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS custom_titles (id TEXT PRIMARY KEY, player_id TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_custom_titles_player ON custom_titles(player_id, created_at)"),
   ]);
   await backfillPlayDays(env);
   ready = true;
@@ -270,10 +280,27 @@ interface WalletRow {
   look: string;
 }
 
-function parseLook(row: Pick<WalletRow, "owned" | "look"> | null | undefined): Look {
+/** Each player's custom titles: player id → (title id → words). */
+export async function customTitlesOf(env: Env, playerIds: string[]): Promise<Map<string, Map<string, string>>> {
+  const out = new Map<string, Map<string, string>>();
+  if (!playerIds.length) return out;
+  const { results } = await env.DB.prepare(
+    "SELECT id, player_id, text FROM custom_titles WHERE player_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+  )
+    .bind(JSON.stringify(playerIds))
+    .all<{ id: string; player_id: string; text: string }>();
+  for (const r of results) {
+    const m = out.get(r.player_id) ?? new Map<string, string>();
+    m.set(r.id, r.text);
+    out.set(r.player_id, m);
+  }
+  return out;
+}
+
+function parseLook(row: Pick<WalletRow, "owned" | "look"> | null | undefined, customTitles?: ReadonlyMap<string, string>): Look {
   if (!row) return {};
   try {
-    return cleanLook(JSON.parse(row.look), JSON.parse(row.owned) as string[]);
+    return cleanLook(JSON.parse(row.look), JSON.parse(row.owned) as string[], customTitles);
   } catch {
     return {};
   }
@@ -289,8 +316,9 @@ export async function looksOf(env: Env, playerIds: string[]): Promise<Map<string
     const { results } = await env.DB.prepare("SELECT player_id, owned, look FROM wallet WHERE player_id IN (SELECT value FROM json_each(?))")
       .bind(JSON.stringify(chunk))
       .all<WalletRow>();
+    const customs = await customTitlesOf(env, chunk);
     for (const r of results) {
-      const look = parseLook(r);
+      const look = parseLook(r, customs.get(r.player_id));
       if (Object.keys(look).length) out.set(r.player_id, look);
     }
   }
@@ -342,6 +370,7 @@ async function status(env: Env, playerId: string, now: number) {
   const wq = weeklyQuests(week);
   const w = await wallet(env, playerId);
   const owned = JSON.parse(w.owned) as string[];
+  const customs = (await customTitlesOf(env, [playerId])).get(playerId) ?? new Map<string, string>();
   const ach = await achievementStats(env, playerId, w.lifetime);
   const days = await daysPlayed(env, playerId);
   const keys = [
@@ -370,7 +399,8 @@ async function status(env: Env, playerId: string, now: number) {
     pearls: w.pearls,
     lifetime: w.lifetime,
     owned,
-    look: parseLook(w),
+    look: parseLook(w, customs),
+    customTitles: [...customs].map(([id, text]) => ({ id, text })),
     daily: { date, quests: dq.map(quest(date, "d")) },
     weekly: { week, endsAt, quests: wq.map(quest(week, "w")) },
     streak: {
@@ -456,16 +486,61 @@ rewardRoutes.post("/api/shop/equip", async (c) => {
   const { slot, id } = await c.req.json<{ slot?: string; id?: string }>().catch(() => ({ slot: "", id: "" }));
   if (!SLOTS.includes(slot as Slot)) throw new HttpError(400, "Unknown slot");
   const itemId = String(id || DEFAULT_LOOK[slot as Slot]);
-  const item = ITEM_BY_ID.get(itemId);
-  if (!item || item.slot !== slot) throw new HttpError(400, "That doesn't go there");
   await ensureRewards(c.env);
   const w = await wallet(c.env, playerId);
   const owned = JSON.parse(w.owned) as string[];
-  if (!ownsItem(owned, itemId)) throw new HttpError(400, "You don't own that yet");
-  const look = { ...parseLook(w), [slot as Slot]: itemId };
+  const customs = (await customTitlesOf(c.env, [playerId])).get(playerId) ?? new Map<string, string>();
+  if (slot === "title" && isCustomTitleId(itemId)) {
+    if (!customs.has(itemId)) throw new HttpError(400, "You don't have that title");
+  } else {
+    const item = ITEM_BY_ID.get(itemId);
+    if (!item || item.slot !== slot) throw new HttpError(400, "That doesn't go there");
+    if (!ownsItem(owned, itemId)) throw new HttpError(400, "You don't own that yet");
+  }
+  const { titleText: _, ...stored } = { ...parseLook(w, customs), [slot as Slot]: itemId };
+  const look = cleanLook(stored, owned, customs);
+  delete look.titleText; // the words are looked up fresh each time, never stored in the look
   await c.env.DB.batch([
     c.env.DB.prepare("INSERT OR IGNORE INTO wallet (player_id) VALUES (?)").bind(playerId),
-    c.env.DB.prepare("UPDATE wallet SET look = ? WHERE player_id = ?").bind(JSON.stringify(cleanLook(look, owned)), playerId),
+    c.env.DB.prepare("UPDATE wallet SET look = ? WHERE player_id = ?").bind(JSON.stringify(look), playerId),
   ]);
   return c.json(await status(c.env, playerId, Date.now()));
+});
+
+/**
+ * Buy a custom title: the player writes the words (checked like nicknames),
+ * pays CUSTOM_TITLE.price pearls, and it's equipped straight away. The words
+ * can't be changed afterwards, but players can buy as many as they like.
+ *
+ * One batch, so it's all or nothing: the title row is only added if the
+ * balance covers it, the pearls are only taken if that row now exists, and
+ * the history line is written the same way. A double tap can't pay twice
+ * because each attempt has its own new id.
+ */
+rewardRoutes.post("/api/shop/custom-title", async (c) => {
+  const playerId = pid(c);
+  const { text } = await c.req.json<{ text?: string }>().catch(() => ({ text: "" }));
+  const problem = customTitleProblem(String(text ?? ""));
+  if (problem) throw new HttpError(400, problem);
+  const words = tidyCustomTitle(String(text));
+  await ensureRewards(c.env);
+  const w = await wallet(c.env, playerId);
+  const price = CUSTOM_TITLE.price;
+  if (w.pearls < price) throw new HttpError(400, `You need ${price - w.pearls} more pearls`);
+  const id = `${CUSTOM_TITLE.prefix}${crypto.randomUUID().slice(0, 12)}`;
+  const now = Date.now();
+  const made = "EXISTS (SELECT 1 FROM custom_titles WHERE id = ?2)";
+  const db = c.env.DB;
+  await db.batch([
+    db.prepare(
+      "INSERT INTO custom_titles (id, player_id, text, created_at) SELECT ?, ?, ?, ? WHERE (SELECT pearls FROM wallet WHERE player_id = ?) >= ?",
+    ).bind(id, playerId, words, now, playerId, price),
+    db.prepare(`UPDATE wallet SET pearls = pearls - ?3, look = json_set(look, '$.title', ?2) WHERE player_id = ?1 AND ${made}`).bind(playerId, id, price),
+    db.prepare(
+      `INSERT INTO reward_claims (player_id, key, pearls, label, nonce, created_at) SELECT ?1, 'title:' || ?2, ?3, ?4, 'shop', ?5 WHERE ${made}`,
+    ).bind(playerId, id, -price, `Custom title: ${words}`.slice(0, 80), now),
+  ]);
+  const ok = await db.prepare("SELECT 1 FROM custom_titles WHERE id = ?").bind(id).first();
+  if (!ok) throw new HttpError(409, "Something changed. Try again.");
+  return c.json(await status(c.env, playerId, now));
 });

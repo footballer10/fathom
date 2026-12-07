@@ -12,14 +12,20 @@
  * your balance) and the website (which shows the shop and draws the items).
  */
 
+import { isProfane } from "./profanity";
+
 // ---------------------------------------------------------------------------
 // Items
 // ---------------------------------------------------------------------------
 
 export type Slot = "skin" | "trail" | "buddy" | "burst" | "theme" | "title" | "color";
 
-/** What a player has equipped, one item id per slot (missing = the default). */
-export type Look = Partial<Record<Slot, string>>;
+/**
+ * What a player has equipped, one item id per slot (missing = the default).
+ * A custom title is equipped as `title: "custom:<id>"`, and the server fills
+ * in `titleText` with its words whenever it sends a look out.
+ */
+export type Look = Partial<Record<Slot, string>> & { titleText?: string };
 
 export interface ShopItem {
   id: string;
@@ -200,17 +206,55 @@ export function ownsItem(owned: readonly string[], id: string): boolean {
   return !!item && (item.price === 0 || owned.includes(id));
 }
 
-/** Keep only equipped items that exist, sit in the right slot and are owned. */
-export function cleanLook(look: unknown, owned: readonly string[]): Look {
+/**
+ * Keep only equipped items that exist, sit in the right slot and are owned.
+ * `customTitles` maps the player's custom title ids to their words; an equipped
+ * custom title is kept only if it's still in there (the admin can remove them).
+ */
+export function cleanLook(look: unknown, owned: readonly string[], customTitles?: ReadonlyMap<string, string>): Look {
   const out: Look = {};
   if (!look || typeof look !== "object") return out;
   for (const slot of SLOTS) {
     const id = (look as Record<string, unknown>)[slot];
     if (typeof id !== "string") continue;
+    if (slot === "title" && isCustomTitleId(id)) {
+      const text = customTitles?.get(id);
+      if (text) {
+        out.title = id;
+        out.titleText = text;
+      }
+      continue;
+    }
     const item = ITEM_BY_ID.get(id);
     if (item && item.slot === slot && ownsItem(owned, id) && id !== DEFAULT_LOOK[slot]) out[slot] = id;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Custom titles: write your own title for pearls. The words can't be changed
+// once bought, but you can buy as many as you like and switch between them.
+// ---------------------------------------------------------------------------
+
+export const CUSTOM_TITLE = { price: 5000, minLength: 2, maxLength: 24, prefix: "custom:" } as const;
+
+export function isCustomTitleId(id: string): boolean {
+  return id.startsWith(CUSTOM_TITLE.prefix);
+}
+
+/** Tidy a custom title (trim, single spaces). */
+export function tidyCustomTitle(text: string): string {
+  return text.normalize("NFC").trim().replace(/\s+/g, " ");
+}
+
+/** Why a custom title isn't allowed, or null if it's fine. Checks the tidied text. */
+export function customTitleProblem(text: string): string | null {
+  const t = tidyCustomTitle(text);
+  if (t.length < CUSTOM_TITLE.minLength) return `Titles need at least ${CUSTOM_TITLE.minLength} characters`;
+  if (t.length > CUSTOM_TITLE.maxLength) return `Titles can be at most ${CUSTOM_TITLE.maxLength} characters`;
+  if (!/^[\p{L}\p{N} _.,'!?&:#+-]+$/u.test(t)) return "Use letters, numbers, spaces and simple punctuation only";
+  if (isProfane(t)) return "Please pick a different title";
+  return null;
 }
 
 // ---------------------------------------------------------------------------

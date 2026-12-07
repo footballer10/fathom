@@ -601,7 +601,7 @@ export function PlayerName({
   className?: string;
   children?: ReactNode;
 }) {
-  const title = look?.title ? ITEM_BY_ID.get(look.title)?.name : null;
+  const title = look?.title ? (look.titleText ?? ITEM_BY_ID.get(look.title)?.name) : null;
   const ns = nameStyle(look);
   return (
     <span className={`pname ${inline ? "pname--inline" : ""} ${className}`}>

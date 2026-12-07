@@ -36,6 +36,7 @@ interface PlayerDetail {
   activity: { at: number; what: string }[];
   pearls: number;
   owned: string[];
+  customTitles: { id: string; text: string }[];
   ban: { reason: string; banned_at: number } | null;
 }
 
@@ -81,7 +82,7 @@ export function PlayersTab() {
         <GiftPanel />
       </details>
       <details className="admin-gift-box">
-        <summary>➖ Take items or pearls away from a player</summary>
+        <summary>➖ Take items, titles or pearls away from a player</summary>
         <TakePanel />
       </details>
       <div className="admin-row">
@@ -527,12 +528,29 @@ export function GiftPanel({ playerId, owned = [], onGiven }: { playerId?: string
  * Only items they own are shown. Used inside a player's card, or on its own
  * with a search box.
  */
-export function TakePanel({ playerId, owned = [], pearls: balance = 0, onTaken }: { playerId?: string; owned?: string[]; pearls?: number; onTaken?: (r: { pearls: number; owned: string[] }) => void }) {
+type Titles = { id: string; text: string }[];
+const NO_TITLES: Titles = [];
+
+export function TakePanel({
+  playerId,
+  owned = [],
+  pearls: balance = 0,
+  customTitles = NO_TITLES,
+  onTaken,
+}: {
+  playerId?: string;
+  owned?: string[];
+  pearls?: number;
+  customTitles?: Titles;
+  onTaken?: (r: { pearls: number; owned: string[]; customTitles: Titles }) => void;
+}) {
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<{ id: string; nickname: string | null; friend_code: string | null }[] | null>(null);
   const [target, setTarget] = useState<string | null>(playerId ?? null);
   const [have, setHave] = useState<string[]>(owned);
   const [has, setHas] = useState(balance);
+  const [titles, setTitles] = useState<Titles>(customTitles);
+  const [pickedTitles, setPickedTitles] = useState<string[]>([]);
   const [picked, setPicked] = useState<string[]>([]);
   const [pearls, setPearls] = useState(0);
   const [note, setNote] = useState("");
@@ -543,7 +561,8 @@ export function TakePanel({ playerId, owned = [], pearls: balance = 0, onTaken }
     if (!playerId) return;
     setHave(owned);
     setHas(balance);
-  }, [playerId, owned, balance]);
+    setTitles(customTitles);
+  }, [playerId, owned, balance, customTitles]);
 
   const search = async () => {
     setMsg(null);
@@ -561,17 +580,29 @@ export function TakePanel({ playerId, owned = [], pearls: balance = 0, onTaken }
     const d = await admin<PlayerDetail>(`/api/admin/player/${encodeURIComponent(id)}`).catch(() => null);
     setHave(d?.owned ?? []);
     setHas(d?.pearls ?? 0);
+    setTitles(d?.customTitles ?? []);
+    setPickedTitles([]);
   };
   const take = async () => {
     if (!target) return;
-    const what = [pearls ? `${Math.min(pearls, has)} pearls` : "", picked.length ? `${picked.length} item${picked.length === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
+    const what = [
+      pearls ? `${Math.min(pearls, has)} pearls` : "",
+      picked.length ? `${picked.length} item${picked.length === 1 ? "" : "s"}` : "",
+      pickedTitles.length ? `${pickedTitles.length} custom title${pickedTitles.length === 1 ? "" : "s"}` : "",
+    ]
+      .filter(Boolean)
+      .join(" and ");
     if (!confirm(`Take ${what} away from this player? This can't be undone (you can gift them back later).`)) return;
     setBusy(true);
     setMsg(null);
     try {
-      const r = await admin<{ pearls: number; owned: string[]; taken: number }>("/api/admin/take", { body: { playerId: target, items: picked, pearls, note } });
+      const r = await admin<{ pearls: number; owned: string[]; customTitles: Titles; taken: number }>("/api/admin/take", {
+        body: { playerId: target, items: picked, customTitles: pickedTitles, pearls, note },
+      });
       setHave(r.owned);
       setHas(r.pearls);
+      setTitles(r.customTitles);
+      setPickedTitles([]);
       setMsg(`Done. They now have ${r.pearls.toLocaleString()} pearls and ${r.owned.length} items.`);
       setPicked([]);
       setPearls(0);
@@ -644,15 +675,35 @@ export function TakePanel({ playerId, owned = [], pearls: balance = 0, onTaken }
               })}
             </div>
           )}
+          {titles.length > 0 && (
+            <div>
+              <b className="small">Custom titles they wrote</b>
+              <div className="admin-gift-chips">
+                {titles.map((t) => {
+                  const on = pickedTitles.includes(t.id);
+                  return (
+                    <button key={t.id} className={`admin-gift-chip ${on ? "admin-gift-chip--take" : ""}`} onClick={() => setPickedTitles((p) => (on ? p.filter((x) => x !== t.id) : [...p, t.id]))}>
+                      {on ? "✕ " : ""}"{t.text}"
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <label className="admin-gift-row">
             Reason (shows in their pearl history) <input value={note} maxLength={50} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Gifted by mistake" />
           </label>
-          <button className="btn btn--danger" disabled={busy || (!picked.length && !pearls)} onClick={() => void take()}>
-            Take away{picked.length ? ` ${picked.length} item${picked.length === 1 ? "" : "s"}` : ""}
-            {picked.length && pearls ? " +" : ""}
-            {pearls ? ` ${pearls} pearls` : ""}
+          <button className="btn btn--danger" disabled={busy || (!picked.length && !pickedTitles.length && !pearls)} onClick={() => void take()}>
+            Take away
+            {[
+              picked.length ? ` ${picked.length} item${picked.length === 1 ? "" : "s"}` : "",
+              pickedTitles.length ? ` ${pickedTitles.length} title${pickedTitles.length === 1 ? "" : "s"}` : "",
+              pearls ? ` ${pearls} pearls` : "",
+            ]
+              .filter(Boolean)
+              .join(" +")}
           </button>
-          <p className="muted small">Removed items are unequipped. Free starter items can't be taken.</p>
+          <p className="muted small">Removed items and titles are unequipped. Custom titles are deleted for good (no refund). Free starter items can't be taken.</p>
         </>
       )}
       {msg && <p className="small">{msg}</p>}
@@ -911,6 +962,7 @@ export function PlayerModal({ open, setOpen }: { open: PlayerDetail; setOpen: (p
             <p className="muted small">
               Joined {when(open.joined)}
               {open.friendCode ? ` · friend code ${open.friendCode}` : ""} · {open.pearls.toLocaleString()} pearls · {open.owned.length} items
+              {open.customTitles?.length ? ` · custom titles: ${open.customTitles.map((t) => `"${t.text}"`).join(", ")}` : ""}
             </p>
             <BanButton player={open} onChanged={(ban) => setOpen({ ...open, ban })} />
             <DivesPanel key={`d-${open.id}`} playerId={open.id} />
@@ -919,8 +971,8 @@ export function PlayerModal({ open, setOpen }: { open: PlayerDetail; setOpen: (p
               <GiftPanel key={open.id} playerId={open.id} owned={open.owned} onGiven={(r) => setOpen({ ...open, ...r })} />
             </details>
             <details className="admin-gift-box">
-              <summary>➖ Take items or pearls away from this player</summary>
-              <TakePanel key={`t-${open.id}`} playerId={open.id} owned={open.owned} pearls={open.pearls} onTaken={(r) => setOpen({ ...open, ...r })} />
+              <summary>➖ Take items, titles or pearls away from this player</summary>
+              <TakePanel key={`t-${open.id}`} playerId={open.id} owned={open.owned} pearls={open.pearls} customTitles={open.customTitles} onTaken={(r) => setOpen({ ...open, ...r })} />
             </details>
             <ul className="admin-activity">
               {open.activity.map((a, i) => (

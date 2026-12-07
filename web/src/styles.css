@@ -2413,6 +2413,12 @@ body:has(.battle) .toasts { bottom: 104px; }
 .shop-on { color: var(--accent); font-weight: 800; font-size: 0.9rem; padding: 6px 0; }
 .shop-unlock { font-size: 0.8rem; color: #ffd166; line-height: 1.3; }
 .shop-card .btn { display: inline-flex; align-items: center; gap: 5px; }
+.custom-title { display: grid; gap: 8px; }
+.custom-title h3, .custom-title p { margin: 0; }
+.custom-title-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.custom-title-input { flex: 1; min-width: 180px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--glass-border); background: rgba(0, 0, 0, 0.25); font-size: 1rem; }
+.custom-title-row .btn { display: inline-flex; align-items: center; gap: 5px; }
+.custom-title .shop-grid { margin-top: 4px; }
 .preview-emoji { font-size: 2.2rem; }
 .preview-none { font-size: 1.6rem; opacity: 0.5; }
 .preview-name { font-size: 1.3rem; font-weight: 800; }

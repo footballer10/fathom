@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useState } from "react";
-import { DEFAULT_LOOK, ITEMS, ITEM_BY_ID, SLOTS, SLOT_INFO, ownsItem } from "@fathom/shared";
+import { CUSTOM_TITLE, DEFAULT_LOOK, ITEMS, ITEM_BY_ID, SLOTS, SLOT_INFO, customTitleProblem, ownsItem, tidyCustomTitle } from "@fathom/shared";
 import type { ShopItem, Slot } from "@fathom/shared";
 import { navigate } from "../router";
-import { buyItem, claimReward, equipItem, readyToClaim, refreshRewards, useMyLook, usePearlGain, useRewards } from "../rewards";
+import { buyCustomTitle, buyItem, claimReward, equipItem, readyToClaim, refreshRewards, useMyLook, usePearlGain, useRewards } from "../rewards";
 import type { QuestView, RewardsStatus } from "../rewards";
 import { ItemPreview, PlayerName, SubRig } from "./Cosmetics";
 import { getNickname } from "../nickname";
@@ -287,6 +287,82 @@ function ShopCard({ item, s, equipped, busy, onBuy, onEquip }: { item: ShopItem;
   );
 }
 
+/**
+ * Write your own title. The words are fixed once bought (so pick carefully),
+ * but you can buy as many as you like and switch between them here.
+ */
+function CustomTitles({ s, equippedTitle, busy, act }: { s: RewardsStatus; equippedTitle: string; busy: boolean; act: (fn: () => Promise<void>, ok: string) => Promise<void> }) {
+  const [text, setText] = useState("");
+  const words = tidyCustomTitle(text);
+  const problem = text.trim() ? customTitleProblem(text) : null;
+  const short = CUSTOM_TITLE.price - s.pearls;
+  const buy = () => {
+    if (!confirm(`Buy the title "${words}" for ${CUSTOM_TITLE.price.toLocaleString("en-US")} pearls?\n\nThe words can't be changed after you buy it, so check the spelling. You can always buy another one.`)) return;
+    void act(async () => {
+      await buyCustomTitle(words);
+      setText("");
+    }, `Your new title "${words}" is on!`);
+  };
+  return (
+    <div className="card custom-title">
+      <h3>✍️ Make your own title</h3>
+      <p className="muted small">
+        Write any title you like, up to {CUSTOM_TITLE.maxLength} characters. Once it's bought the words can't be changed, but you can buy as many titles as you want and
+        switch between them. Titles that break the rules can be removed.
+      </p>
+      <div className="custom-title-row">
+        <input
+          className="custom-title-input"
+          value={text}
+          maxLength={CUSTOM_TITLE.maxLength + 8}
+          placeholder="e.g. Keeper of the Krill"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && !busy && !problem && words && short <= 0 && buy()}
+        />
+        <button className="btn btn--primary" disabled={busy || !words || !!problem || short > 0} onClick={buy} title={short > 0 ? `${short.toLocaleString("en-US")} more pearls needed` : undefined}>
+          <Pearl size={14} /> {CUSTOM_TITLE.price.toLocaleString("en-US")}
+        </button>
+      </div>
+      <p className="small">
+        {problem ? (
+          <span className="error-text">{problem}</span>
+        ) : words ? (
+          <>
+            Preview: <span className="ptitle">{words}</span>{" "}
+            <span className="muted">
+              ({words.length}/{CUSTOM_TITLE.maxLength})
+            </span>
+          </>
+        ) : short > 0 ? (
+          <span className="muted">You need {short.toLocaleString("en-US")} more pearls.</span>
+        ) : null}
+      </p>
+      {s.customTitles.length > 0 && (
+        <ul className="shop-grid">
+          {s.customTitles.map((t) => {
+            const on = equippedTitle === t.id;
+            return (
+              <li key={t.id} className={`shop-card ${on ? "shop-card--on" : ""}`}>
+                <div className="shop-preview">
+                  <span className="ptitle ptitle--big">{t.text}</span>
+                </div>
+                <span className="muted small shop-desc">Your custom title</span>
+                {on ? (
+                  <span className="shop-on">✓ Using</span>
+                ) : (
+                  <button className="btn btn--small" disabled={busy} onClick={() => void act(() => equipItem("title", t.id), `Now using "${t.text}".`)}>
+                    Use
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function ShopPage() {
   const s = useRewards();
   const look = useMyLook();
@@ -335,6 +411,8 @@ export function ShopPage() {
       </div>
       <p className="muted small center">{SLOT_INFO[slot].blurb}</p>
       {msg && <p className={msg.tone === "good" ? "good-text center" : "error-text center"}>{msg.text}</p>}
+
+      {slot === "title" && <CustomTitles s={s} equippedTitle={look.title ?? DEFAULT_LOOK.title} busy={busy} act={act} />}
 
       <ul className="shop-grid">
         {items.map((item) => (

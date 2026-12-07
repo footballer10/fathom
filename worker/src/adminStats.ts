@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import { HttpError } from "./env";
-import { ensureRewards, earnStatements } from "./rewards";
+import { customTitlesOf, ensureRewards, earnStatements } from "./rewards";
 import { banOf } from "./bans";
 import { ITEM_BY_ID, cleanLook } from "@fathom/shared";
 import type { Look } from "@fathom/shared";
@@ -178,6 +178,7 @@ export function registerAdminStats(routes: Hono<AppEnv>) {
       activity: items.slice(0, 80),
       pearls: w?.pearls ?? 0,
       owned: w ? (JSON.parse(w.owned) as string[]) : [],
+      customTitles: [...((await customTitlesOf(c.env, [id])).get(id) ?? new Map<string, string>())].map(([tid, text]) => ({ id: tid, text })),
       ban: await banOf(c.env, id),
     });
   });
@@ -224,21 +225,25 @@ export function registerAdminStats(routes: Hono<AppEnv>) {
    * items are unequipped too. Free starter items can't be taken (everyone owns
    * them). Earned items don't come back on their own, because the reward that
    * paid them is already marked as collected. The removal shows in the
-   * player's pearl history as a negative line.
+   * player's pearl history as a negative line. Custom titles (`customTitles`,
+   * by id) are deleted for good; no pearls are refunded.
    */
   routes.post("/api/admin/take", async (c) => {
-    const body = await c.req.json<{ playerId?: string; items?: string[]; pearls?: number; note?: string }>().catch(() => ({}) as Record<string, never>);
+    const body = await c.req
+      .json<{ playerId?: string; items?: string[]; customTitles?: string[]; pearls?: number; note?: string }>()
+      .catch(() => ({}) as Record<string, never>);
     const playerId = String(body.playerId ?? "");
     const db = c.env.DB;
     const exists = await db.prepare("SELECT id FROM players WHERE id = ?").bind(playerId).first();
     if (!exists) throw new HttpError(404, "No such player");
     const items = [...new Set((body.items ?? []).map(String))];
+    const titles = [...new Set((body.customTitles ?? []).map(String))];
     const bad = items.filter((i) => !ITEM_BY_ID.has(i));
     if (bad.length) throw new HttpError(400, `Unknown item: ${bad.join(", ")}`);
     const free = items.filter((i) => ITEM_BY_ID.get(i)?.price === 0);
     if (free.length) throw new HttpError(400, `Free starter items can't be taken: ${free.join(", ")}`);
     const pearls = Math.max(0, Math.min(1_000_000, Math.round(Number(body.pearls) || 0)));
-    if (!items.length && !pearls) throw new HttpError(400, "Pick at least one item or some pearls");
+    if (!items.length && !titles.length && !pearls) throw new HttpError(400, "Pick at least one item, title or some pearls");
     const note = String(body.note ?? "").trim().slice(0, 50);
     await ensureRewards(c.env);
     const w = await db.prepare("SELECT pearls, owned, look FROM wallet WHERE player_id = ?").bind(playerId).first<{ pearls: number; owned: string; look: string }>();
@@ -246,10 +251,15 @@ export function registerAdminStats(routes: Hono<AppEnv>) {
     const owned = JSON.parse(w.owned) as string[];
     const missing = items.filter((i) => !owned.includes(i));
     if (missing.length) throw new HttpError(400, `They don't have: ${missing.map((i) => ITEM_BY_ID.get(i)?.name ?? i).join(", ")}`);
+    const customs = (await customTitlesOf(c.env, [playerId])).get(playerId) ?? new Map<string, string>();
+    if (titles.some((t) => !customs.has(t))) throw new HttpError(400, "They don't have one of those custom titles any more");
+    const titleWords = titles.map((t) => `"${customs.get(t)}"`);
+    for (const t of titles) customs.delete(t);
     const keep = owned.filter((i) => !items.includes(i));
     let look: Look = {};
     try {
-      look = cleanLook(JSON.parse(w.look), keep);
+      look = cleanLook(JSON.parse(w.look), keep, customs);
+      delete look.titleText; // looked up fresh each time, never stored
     } catch {
       // A broken look resets to the defaults.
     }
@@ -260,12 +270,15 @@ export function registerAdminStats(routes: Hono<AppEnv>) {
       .bind(taken, JSON.stringify(keep), JSON.stringify(look), playerId, w.pearls, w.owned)
       .run();
     if (!res.meta.changes) throw new HttpError(409, "Their wallet just changed. Try again.");
-    const what = [taken ? `${taken} pearls` : "", ...items.map((i) => ITEM_BY_ID.get(i)?.name ?? i)].filter(Boolean).join(", ");
+    if (titles.length) {
+      await db.prepare("DELETE FROM custom_titles WHERE player_id = ? AND id IN (SELECT value FROM json_each(?))").bind(playerId, JSON.stringify(titles)).run();
+    }
+    const what = [taken ? `${taken} pearls` : "", ...items.map((i) => ITEM_BY_ID.get(i)?.name ?? i), ...titleWords].filter(Boolean).join(", ");
     await db
       .prepare("INSERT INTO reward_claims (player_id, key, pearls, label, nonce, created_at) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(playerId, `take:${crypto.randomUUID()}`, -taken, (note ? `Removed: ${note}` : `Removed: ${what}`).slice(0, 80), "admin", Date.now())
       .run();
-    return c.json({ ok: true, pearls: w.pearls - taken, owned: keep, taken });
+    return c.json({ ok: true, pearls: w.pearls - taken, owned: keep, customTitles: [...customs].map(([id, text]) => ({ id, text })), taken });
   });
 
   /** Recent Dailies at a glance: divers, average depth, and the seven prompts. */
