@@ -755,7 +755,7 @@ interface AdminDive {
   at: number;
   title: string;
   score: string;
-  answers: { prompt: string; canonical: string | null; tier: number | null; seconds: number | null }[];
+  answers: { prompt: string; canonical: string | null; tier: number | null; seconds: number | null; wrong?: number }[];
   avgSeconds: number | null;
 }
 
@@ -825,6 +825,7 @@ function DivesPanel({ playerId }: { playerId: string }) {
                       <span className="muted">{a.prompt}</span> → <b>{a.canonical ?? "missed"}</b>
                       {a.tier ? ` · ${tierInfo(a.tier as TierPoints).name}` : ""}
                       {a.seconds !== null ? ` · ${a.seconds}s` : ""}
+                      {a.wrong ? ` · ${a.wrong} wrong first` : ""}
                     </li>
                   ))}
                 </ol>

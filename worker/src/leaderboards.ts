@@ -6,6 +6,7 @@ import { friendStatus } from "./social";
 import { looksOf, partyRewards } from "./rewards";
 import { ensureBans } from "./bans";
 import type { Look } from "@fathom/shared";
+import type { PartyLogEntry } from "./room";
 import { HttpError } from "./env";
 import type { Env } from "./env";
 
@@ -33,18 +34,32 @@ export async function recordPartyResults(
   results: { playerId: string; rank: number; score: number }[],
   now: number,
   variant = "classic",
+  answers: PartyLogEntry[] = [],
 ) {
   if (results.length < 2) return;
   await ensurePartyResults(env);
   await ensureSchema(env);
-  await env.DB.batch(
-    results.flatMap((r) => [
+  // The answer log goes in as one JSON array (one statement however long the game was).
+  const counted = new Set(results.map((r) => r.playerId));
+  const log = answers.filter((a) => counted.has(a.playerId)).map((a, i) => ({ ...a, i, corrected: a.corrected ? 1 : 0 }));
+  await env.DB.batch([
+    ...results.flatMap((r) => [
       env.DB.prepare(
         "INSERT INTO party_results (kind, variant, room, player_id, rank, player_count, score, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       ).bind(kind, variant, room, r.playerId, r.rank, results.length, r.score, now),
       partyResultStatement(env, r.playerId, kind, variant, r.rank === 1),
     ]),
-  );
+    ...(log.length
+      ? [
+          env.DB.prepare(
+            `INSERT INTO party_answers (room, finished_at, player_id, idx, question_id, prompt, canonical, tier, ms, wrong, corrected)
+             SELECT ?1, ?2, json_extract(j.value, '$.playerId'), json_extract(j.value, '$.i'), json_extract(j.value, '$.qid'), json_extract(j.value, '$.prompt'), json_extract(j.value, '$.canonical'),
+                    json_extract(j.value, '$.tier'), json_extract(j.value, '$.ms'), json_extract(j.value, '$.wrong'), json_extract(j.value, '$.corrected')
+             FROM json_each(?3) AS j`,
+          ).bind(room, now, JSON.stringify(log)),
+        ]
+      : []),
+  ]);
   const rewards = await partyRewards(env, room, results, now);
   if (rewards.length) await env.DB.batch(rewards);
 }

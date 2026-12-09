@@ -97,6 +97,26 @@ interface DiveAnswer {
   at: number;
 }
 
+/**
+ * One player's answer (or miss) on one prompt, kept for the admin portal so
+ * party play can be reviewed like solo dives. Saved when the game ends.
+ */
+export interface PartyLogEntry {
+  playerId: string;
+  qid: string;
+  prompt: string;
+  canonical: string | null;
+  tier: TierPoints | null;
+  /** From the question (Dive) or the start of their turn (Battle) to the answer, or to the buzzer. */
+  ms: number;
+  /** Wrong guesses before it. */
+  wrong: number;
+  corrected: boolean;
+}
+
+/** Enough for a long Battle; anything past this isn't logged. */
+const PARTY_LOG_MAX = 600;
+
 interface DiveRound {
   questionIds: string[];
   index: number;
@@ -143,6 +163,8 @@ interface BattleRound {
   best: Best;
   /** Relay: the letter the next answer must start with (for the team whose turn it is). */
   letter?: string | null;
+  /** Wrong guesses in the current turn (for the answer log). */
+  turnWrong?: number;
   /** Relay: each team chains off its own last answer. */
   teamLetters?: [string | null, string | null];
   /** Relay: shared lives per team. */
@@ -165,6 +187,8 @@ interface RoomState {
   dive?: DiveRound;
   battle?: BattleRound;
   results?: NonNullable<RoomSnapshot["results"]>;
+  /** This game's answers, for the admin portal (see PartyLogEntry). */
+  log?: PartyLogEntry[];
 }
 
 interface Attachment {
@@ -664,6 +688,7 @@ export class Room extends DurableObject<Env> {
     }
     const players = Object.values(s.seats).filter((x) => !x.spectator);
     s.results = undefined;
+    s.log = [];
 
     if (s.kind === "dive") {
       const set = s.settings as DiveSettings;
@@ -868,6 +893,16 @@ export class Room extends DurableObject<Env> {
         variant === "school" ? matches * DIVE_DEFAULTS.schoolPointsPerMatch : a ? (shared ? Math.floor(a.points / 2) : a.points) : 0;
       seat.score += points;
       seat.timeUsedMs += a ? a.msUsed : set.timerSeconds * 1000;
+      this.logAnswer({
+        playerId: seat.id,
+        qid: d.questionIds[d.index],
+        prompt: d.prompt,
+        canonical: a?.canonical ?? null,
+        tier: a?.tier ?? null,
+        ms: a ? a.msUsed : set.timerSeconds * 1000,
+        wrong: d.penalties[seat.id] ?? 0,
+        corrected: a?.corrected ?? false,
+      });
       seat.depthTrail.push(partyDepth(seat.score, set.questionCount));
       perPlayer.push({
         playerId: seat.id,
@@ -964,7 +999,7 @@ export class Room extends DurableObject<Env> {
     const next = pid && alive.includes(pid) ? pid : alive[0];
     if (!next) return this.gameOver(b.best);
     const seconds = b.baseSeconds;
-    Object.assign(b, { turnPlayerId: next, turnStartedAt: now, turnEndsAt: now + seconds * 1000, nextTurnAt: 0, nextTurnPlayerId: null, confirm: null });
+    Object.assign(b, { turnPlayerId: next, turnStartedAt: now, turnEndsAt: now + seconds * 1000, nextTurnAt: 0, nextTurnPlayerId: null, confirm: null, turnWrong: 0 });
     // Relay: this player's team chain letter, if any unused answer still starts with it.
     const team = s.seats[next].team;
     const want = battleVariant(s) === "relay" && team !== undefined ? b.teamLetters?.[team] ?? null : null;
@@ -1022,6 +1057,7 @@ export class Room extends DurableObject<Env> {
     const relay = battleVariant(s) === "relay";
     // Relay: a valid answer still has to start with the chain letter.
     if (relay && r.accepted && r.canonical && b.letter && firstLetter(r.canonical) !== b.letter) {
+      b.turnWrong = (b.turnWrong ?? 0) + 1;
       b.turnEndsAt -= ((s.settings as BattleSettings).penaltySeconds ?? BATTLE_DEFAULTS.wrongGuessPenaltySeconds) * 1000;
       return this.send(ws, { type: "guessResult", accepted: false, canonical: r.canonical, tier: null, points: 0, corrected: false, reason: "letter", endsAt: b.turnEndsAt });
     }
@@ -1044,6 +1080,16 @@ export class Room extends DurableObject<Env> {
         (b.teamLetters ??= [null, null])[seat.team] = lastLetter(r.canonical);
       }
       if (!b.best || r.tier > b.best.tier) b.best = { nickname: seat.nickname, canonical: r.canonical, tier: r.tier, prompt: b.prompt, at: now };
+      this.logAnswer({
+        playerId: pid,
+        qid: b.questionIds[b.qPos],
+        prompt: b.prompt,
+        canonical: r.canonical,
+        tier: r.tier,
+        ms: now - b.turnStartedAt,
+        wrong: b.turnWrong ?? 0,
+        corrected: r.corrected,
+      });
       this.send(ws, { type: "guessResult", accepted: true, canonical: r.canonical, tier: r.tier, points: r.points, corrected: r.corrected, reason: null, endsAt: b.turnEndsAt });
       this.broadcast({ type: "turnResult", playerId: pid, canonical: r.canonical, tier: r.tier, corrected: r.corrected, livesGained, livesLeft: seat.lives, lifeMeter: seat.lifeMeter });
       if (!(await this.maybeRotate(now, pid))) this.queueNextTurn(pid, now, BATTLE_DEFAULTS.betweenTurnsMs);
@@ -1055,8 +1101,15 @@ export class Room extends DurableObject<Env> {
       const by = b.used.find((u) => u.canonical === r.canonical)?.byPlayerId ?? "";
       this.broadcast({ type: "taken", answerCanonical: r.canonical, byPlayerId: by });
     }
+    b.turnWrong = (b.turnWrong ?? 0) + 1;
     b.turnEndsAt -= ((s.settings as BattleSettings).penaltySeconds ?? BATTLE_DEFAULTS.wrongGuessPenaltySeconds) * 1000;
     this.send(ws, { type: "guessResult", accepted: false, canonical: r.canonical, tier: null, points: 0, corrected: false, reason: r.reason, endsAt: b.turnEndsAt });
+  }
+
+  /** Add to this game's answer log (see PartyLogEntry). */
+  private logAnswer(e: PartyLogEntry) {
+    const log = (this.s!.log ??= []);
+    if (log.length < PARTY_LOG_MAX) log.push(e);
   }
 
   private async battleTimeout(now: number) {
@@ -1065,6 +1118,7 @@ export class Room extends DurableObject<Env> {
     const pid = b.turnPlayerId!;
     const seat = s.seats[pid];
     b.failed += 1;
+    this.logAnswer({ playerId: pid, qid: b.questionIds[b.qPos], prompt: b.prompt, canonical: null, tier: null, ms: now - b.turnStartedAt, wrong: b.turnWrong ?? 0, corrected: false });
     if (battleVariant(s) === "relay" && seat.team !== undefined && b.teamLives) {
       // Relay: the team shares lives, a failed turn breaks the letter chain, and a team at 0 is out.
       b.teamLives[seat.team] -= 1;
@@ -1239,6 +1293,7 @@ export class Room extends DurableObject<Env> {
         results.map((r) => ({ playerId: r.playerId, rank: r.rank, score: r.score })),
         Date.now(),
         (s.settings as { variant?: string }).variant ?? "classic",
+        s.log ?? [],
       ).catch(
         (err) => console.error("recordPartyResults", err),
       ),

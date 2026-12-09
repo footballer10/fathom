@@ -2,7 +2,7 @@ import type { Hono } from "hono";
 import { HttpError } from "./env";
 import type { Env } from "./env";
 import { getQuestions } from "./questions";
-import { ensureSchema, lbStatsStatements } from "./schema";
+import { ensurePartyResults, ensureSchema, lbStatsStatements } from "./schema";
 import { ensureRewards } from "./rewards";
 import { clearLeaderboardCache } from "./leaderboards";
 import { banPlayer, listBans, unbanPlayer } from "./bans";
@@ -25,6 +25,8 @@ export interface DiveAnswer {
   canonical: string | null;
   tier: number | null;
   seconds: number | null;
+  /** Wrong guesses before it (party games only). */
+  wrong?: number;
 }
 
 export interface Dive {
@@ -55,16 +57,25 @@ const avg = (xs: number[]) => (xs.length ? Math.round((xs.reduce((a, b) => a + b
 async function listDives(env: Env, playerId: string): Promise<Dive[]> {
   const db = env.DB;
   await ensureSchema(env);
-  const [sessions, plays, runs, party, abyss] = await db.batch([
+  await ensurePartyResults(env);
+  const [sessions, plays, runs, party, abyss, partyAnswers] = await db.batch([
     db.prepare("SELECT id, mode, date, finished, created_at FROM sessions WHERE player_id = ? ORDER BY created_at DESC LIMIT 80").bind(playerId),
     db.prepare(
       `SELECT p.session_id, p.idx, p.question_id, p.canonical, p.tier, p.points, p.ms_used FROM plays p
        WHERE p.session_id IN (SELECT id FROM sessions WHERE player_id = ? ORDER BY created_at DESC LIMIT 80) ORDER BY p.session_id, p.idx`,
     ).bind(playerId),
     db.prepare("SELECT id, mode, started_at, finished, score, data FROM practice_runs WHERE player_id = ? ORDER BY started_at DESC LIMIT 40").bind(playerId),
-    db.prepare("SELECT id, kind, variant, rank, player_count, score, finished_at FROM party_results WHERE player_id = ? ORDER BY finished_at DESC LIMIT 40").bind(playerId),
+    db.prepare("SELECT id, kind, variant, room, rank, player_count, score, finished_at FROM party_results WHERE player_id = ? ORDER BY finished_at DESC LIMIT 40").bind(playerId),
     db.prepare("SELECT week, question_id, started_at, best_tier, best_answer, best_at, answers FROM abyss_attempts WHERE player_id = ? ORDER BY started_at DESC LIMIT 12").bind(playerId),
+    db.prepare(
+      `SELECT room, finished_at, prompt, canonical, tier, ms, wrong FROM party_answers WHERE player_id = ?1
+         AND finished_at >= COALESCE((SELECT MIN(finished_at) FROM (SELECT finished_at FROM party_results WHERE player_id = ?1 ORDER BY finished_at DESC LIMIT 40)), 0)
+       ORDER BY finished_at, idx`,
+    ).bind(playerId),
   ]);
+  type PartyAnswerRow = { room: string; finished_at: number; prompt: string; canonical: string | null; tier: number | null; ms: number; wrong: number };
+  const byGame = new Map<string, PartyAnswerRow[]>();
+  for (const a of partyAnswers.results as PartyAnswerRow[]) byGame.set(`${a.room}|${a.finished_at}`, [...(byGame.get(`${a.room}|${a.finished_at}`) ?? []), a]);
 
   type PlayRow = { session_id: string; idx: number; question_id: string; canonical: string | null; tier: number | null; points: number; ms_used: number };
   type RunRow = { id: string; mode: string; started_at: number; finished: number; score: number | null; data: string };
@@ -125,15 +136,17 @@ async function listDives(env: Env, playerId: string): Promise<Dive[]> {
       avgSeconds: avg(answers.map((a) => a.seconds).filter((x): x is number => x !== null)),
     });
   }
-  for (const r of party.results as { id: number; kind: string; variant: string | null; rank: number; player_count: number; score: number; finished_at: number }[]) {
+  for (const r of party.results as { id: number; kind: string; variant: string | null; room: string; rank: number; player_count: number; score: number; finished_at: number }[]) {
+    // Answers are only logged for games played since this was added.
+    const pa = byGame.get(`${r.room}|${r.finished_at}`) ?? [];
     out.push({
       kind: "party",
       ref: String(r.id),
       at: r.finished_at,
       title: `Party ${r.kind}${r.variant && r.variant !== "classic" ? ` (${r.variant})` : ""}`,
       score: `placed ${r.rank} of ${r.player_count}`,
-      answers: [],
-      avgSeconds: null,
+      answers: pa.map((a) => ({ prompt: a.prompt, canonical: a.canonical, tier: a.tier, seconds: Math.round(a.ms / 100) / 10, wrong: a.wrong })),
+      avgSeconds: avg(pa.filter((a) => a.canonical).map((a) => a.ms / 1000)),
     });
   }
   for (const a of abyssRows) {
@@ -208,6 +221,7 @@ async function removeDive(env: Env, playerId: string, kind: DiveKind, ref: strin
     if (!r) throw new HttpError(404, "No such party game for this player");
     summary = `party ${r.kind} placed ${r.rank} of ${r.player_count}`;
     stmts.push(db.prepare("DELETE FROM party_results WHERE id = ?").bind(Number(ref)));
+    stmts.push(db.prepare("DELETE FROM party_answers WHERE room = ? AND finished_at = ? AND player_id = ?").bind(r.room, r.finished_at, playerId));
     rewardKeys.push(`party:${r.room}:${r.finished_at}`);
   } else if (kind === "abyss") {
     const a = await db.prepare("SELECT best_answer FROM abyss_attempts WHERE week = ? AND player_id = ?").bind(ref, playerId).first<{ best_answer: string | null }>();

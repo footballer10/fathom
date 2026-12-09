@@ -124,6 +124,14 @@ export async function ensurePartyResults(env: Env) {
          rank INTEGER NOT NULL, player_count INTEGER NOT NULL, score INTEGER NOT NULL, finished_at INTEGER NOT NULL)`,
     ),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_party_results_player ON party_results(player_id)"),
+    // Every answer (and miss) in a finished party game, for the admin portal's dive review.
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS party_answers (
+         room TEXT NOT NULL, finished_at INTEGER NOT NULL, player_id TEXT NOT NULL, idx INTEGER NOT NULL,
+         question_id TEXT NOT NULL, prompt TEXT NOT NULL, canonical TEXT, tier INTEGER, ms INTEGER NOT NULL,
+         wrong INTEGER NOT NULL DEFAULT 0, corrected INTEGER NOT NULL DEFAULT 0)`,
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_party_answers_player ON party_answers(player_id, finished_at)"),
   ]);
   await env.DB.prepare("ALTER TABLE party_results ADD COLUMN variant TEXT NOT NULL DEFAULT 'classic'").run().catch(() => {});
   partyReady = true;
