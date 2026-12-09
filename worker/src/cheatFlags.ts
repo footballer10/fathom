@@ -1,12 +1,13 @@
 import type { Hono } from "hono";
 import { HttpError } from "./env";
 import type { Env } from "./env";
-import { ensureSchema } from "./schema";
+import { ensurePartyResults, ensureSchema } from "./schema";
 import { ensureBans } from "./bans";
 
 /**
  * Possible cheating, for the admin portal's Flagged tab. Nothing here acts on
- * its own: it only lists players whose recent Daily and Unlimited dives look
+ * its own: it only lists players whose recent Daily and Unlimited dives (and
+ * Party Dive / Battle answers, which are logged without the typed text) look
  * like answers were looked up (most likely pasted from an AI), with the reasons,
  * for a person to review.
  *
@@ -66,6 +67,7 @@ export async function flaggedPlayers(env: Env, now: number): Promise<{ flags: Fl
   await ensureSchema(env);
   await ensureBans(env);
   await ensureReviews(env);
+  await ensurePartyResults(env);
   const since = now - WINDOW_DAYS * 86_400_000;
   const meta = await env.DB.prepare("SELECT value FROM meta WHERE key = 'cheat_tracking_since'").first<{ value: string }>();
   const tracking = meta ? Number(meta.value) : now;
@@ -92,8 +94,45 @@ export async function flaggedPlayers(env: Env, now: number): Promise<{ flags: Fl
     .bind(since, tracking)
     .all<Agg>();
 
+  // Party answers (logged since party answer logging began): same counts, minus the typed text,
+  // so they add to every signal except "pasted". Wrong guesses and typo fixes are always tracked.
+  const party = await env.DB.prepare(
+    `SELECT a.player_id, pl.nickname, COUNT(DISTINCT a.room || ':' || a.finished_at) AS games, COUNT(*) AS n,
+            SUM(a.canonical IS NOT NULL) AS ans, SUM(a.tier >= 60) AS rare, SUM(a.tier >= 85) AS deep,
+            SUM(a.corrected) AS typos, SUM(a.wrong) AS wrongs,
+            SUM(CASE WHEN a.canonical IS NOT NULL THEN a.ms ELSE 0 END) AS ms_sum, MAX(a.finished_at) AS last_at
+     FROM party_answers a
+     LEFT JOIN players pl ON pl.id = a.player_id
+     LEFT JOIN cheat_reviews r ON r.player_id = a.player_id
+     WHERE a.finished_at >= ?1 AND a.finished_at > COALESCE(r.dismissed_at, 0)
+       AND a.player_id NOT IN (SELECT player_id FROM bans)
+     GROUP BY a.player_id`,
+  )
+    .bind(since)
+    .all<{ player_id: string; nickname: string | null; games: number; n: number; ans: number; rare: number; deep: number; typos: number; wrongs: number; ms_sum: number; last_at: number }>();
+  const byPlayer = new Map(results.map((r) => [r.player_id, { ...r, party: 0 }]));
+  for (const q of party.results) {
+    const r = byPlayer.get(q.player_id);
+    if (!r) {
+      byPlayer.set(q.player_id, {
+        player_id: q.player_id, nickname: q.nickname, dives: q.games, n: q.n, ans: q.ans, rare: q.rare, deep: q.deep, typos: q.typos,
+        avgms: q.ans ? q.ms_sum / q.ans : null, typed: 0, exact: 0, wrongs: q.wrongs, tracked_ans: q.ans, tracked_typos: q.typos,
+        last_at: q.last_at, party: q.ans,
+      });
+      continue;
+    }
+    const soloMs = (r.avgms ?? 0) * r.ans;
+    Object.assign(r, {
+      dives: r.dives + q.games, n: r.n + q.n, ans: r.ans + q.ans, rare: r.rare + q.rare, deep: r.deep + q.deep, typos: r.typos + q.typos,
+      avgms: r.ans + q.ans ? (soloMs + q.ms_sum) / (r.ans + q.ans) : null,
+      wrongs: r.wrongs + q.wrongs, tracked_ans: r.tracked_ans + q.ans, tracked_typos: r.tracked_typos + q.typos,
+      last_at: Math.max(r.last_at, q.last_at), party: q.ans,
+    });
+  }
+  const all = [...byPlayer.values()];
+
   // The average player, for comparison.
-  const tot = results.reduce(
+  const tot = all.reduce(
     (t, r) => ({ ans: t.ans + r.ans, n: t.n + r.n, rare: t.rare + r.rare, deep: t.deep + r.deep, typed: t.typed + r.typed, exact: t.exact + r.exact }),
     { ans: 0, n: 0, rare: 0, deep: 0, typed: 0, exact: 0 },
   );
@@ -103,7 +142,7 @@ export async function flaggedPlayers(env: Env, now: number): Promise<{ flags: Fl
   const siteExact = tot.typed ? tot.exact / tot.typed : 0;
 
   const flags: Flag[] = [];
-  for (const r of results) {
+  for (const r of all) {
     if (r.ans < MIN_ANSWERS) continue;
     const rare = r.rare / r.ans;
     const deep = r.deep / r.ans;
@@ -125,7 +164,8 @@ export async function flaggedPlayers(env: Env, now: number): Promise<{ flags: Fl
     const secs = (r.avgms ?? 0) / 1000;
     if (secs >= 6 && secs <= 22 && rare >= 0.6) reasons.push(`A steady ${secs.toFixed(1)}s per answer with mostly rare answers, like looking each one up`);
     if (reasons.length >= 2) {
-      flags.push({ playerId: r.player_id, nickname: r.nickname, dives: r.dives, answers: r.ans, score: reasons.length, reasons, lastAt: r.last_at });
+      if (r.party) reasons.push(`(Includes ${r.party} of ${r.ans} answers from party games.)`);
+      flags.push({ playerId: r.player_id, nickname: r.nickname, dives: r.dives, answers: r.ans, score: reasons.length - (r.party ? 1 : 0), reasons, lastAt: r.last_at });
     }
   }
   flags.sort((a, b) => b.score - a.score || b.lastAt - a.lastAt);
