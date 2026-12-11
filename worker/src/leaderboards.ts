@@ -381,3 +381,62 @@ export async function clearLeaderboardCache(env: Env) {
   dailyTopCache.clear();
   await env.KV.delete(KV_KEY).catch(() => {});
 }
+
+/**
+ * Daily "ghost" divers: other players who already finished today's Daily, so
+ * their subs can sink alongside yours, question by question. Only each
+ * question's tier is sent (never the answer), and the game only moves a ghost
+ * after you've finished that question yourself.
+ *
+ * Friends come first; the rest are spread across the day's scores (not just the
+ * best), so there's always someone just ahead and someone just behind. The
+ * day's finishers are read at most once a minute per server instance.
+ */
+const MAX_GHOSTS = 10;
+const ghostCache = new Map<string, { at: number; rows: { player_id: string; nickname: string | null; friend_code: string | null; points: number; tiers: string }[] }>();
+
+leaderboardRoutes.get("/api/daily/ghosts", async (c: Context<AppEnv>) => {
+  const id = c.req.header("X-Player-Id") ?? "";
+  if (!/^[\w-]{8,64}$/.test(id)) throw new HttpError(400, "Missing or invalid player id");
+  const date = String(c.req.query("date") ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, "Bad date");
+  const now = Date.now();
+  let entry = ghostCache.get(date);
+  if (!entry || now - entry.at > 60_000) {
+    await ensureSchema(c.env);
+    await ensureBans(c.env);
+    const { results } = await c.env.DB.prepare(
+      `SELECT d.player_id, p.nickname, p.friend_code, d.points, d.tiers FROM daily_results d JOIN players p ON p.id = d.player_id
+       WHERE d.date = ? AND p.id NOT IN (SELECT player_id FROM bans) ORDER BY d.points DESC LIMIT 500`,
+    )
+      .bind(date)
+      .all<{ player_id: string; nickname: string | null; friend_code: string | null; points: number; tiers: string }>();
+    entry = { at: now, rows: results };
+    ghostCache.set(date, entry);
+    if (ghostCache.size > 10) ghostCache.delete(ghostCache.keys().next().value!);
+  }
+  const others = entry.rows.filter((r) => r.player_id !== id);
+  const { friends } = await friendStatus(c.env, id).catch(() => ({ friends: new Set<string>() }));
+  const picked = others.filter((r) => friends.has(r.player_id)).slice(0, MAX_GHOSTS);
+  // Fill the rest evenly across the score range (rows are already best-first).
+  const pool = others.filter((r) => !friends.has(r.player_id));
+  const slots = MAX_GHOSTS - picked.length;
+  if (slots > 0 && pool.length) {
+    if (pool.length <= slots) picked.push(...pool);
+    else for (let i = 0; i < slots; i++) picked.push(pool[Math.round((i * (pool.length - 1)) / (slots - 1 || 1))]);
+  }
+  const unique = [...new Map(picked.map((r) => [r.player_id, r])).values()];
+  const looks = await looksOf(c.env, unique.map((r) => r.player_id)).catch(() => new Map<string, Look>());
+  return c.json({
+    date,
+    total: others.length,
+    ghosts: unique.map((r, i) => ({
+      key: `g${i}`,
+      name: r.nickname ?? "Diver",
+      friend: friends.has(r.player_id),
+      code: r.friend_code,
+      look: looks.get(r.player_id) ?? {},
+      tiers: JSON.parse(r.tiers) as (number | null)[],
+    })),
+  });
+});

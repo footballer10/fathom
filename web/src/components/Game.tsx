@@ -27,6 +27,7 @@ export function Game({
   category,
   date,
   onDepth,
+  onProgress,
   onFinished,
   onQuit,
 }: {
@@ -36,6 +37,8 @@ export function Game({
   date?: string;
   /** Total points so far; the parent sinks the diver to match. */
   onDepth: (totalPoints: number) => void;
+  /** Daily ghosts: how many questions you've finished, your points, and the Daily's date. */
+  onProgress?: (questionsDone: number, points: number, date: string | null) => void;
   onFinished: (result: FinishResponse, sessionId: string) => void;
   onQuit: () => void;
 }) {
@@ -78,13 +81,15 @@ export function Game({
     setPhase("reveal");
     revealShownAt.current = performance.now();
     onDepth(sumPoints(s));
+    onProgress?.(s.plays.length, sumPoints(s), s.date);
     setReveal(await api.reveal(s.sessionId, idx));
-  }, [onDepth]);
+  }, [onDepth, onProgress]);
 
   const applyState = useCallback(
     async (s: SessionState) => {
       setSession(s);
       onDepth(sumPoints(s));
+      onProgress?.(s.plays.length, sumPoints(s), s.date);
       if (s.finished) {
         onFinished(await api.finish(s.sessionId), s.sessionId);
         return;
@@ -105,7 +110,7 @@ export function Game({
       setEndsAt(s.current.endsAt);
       setPhase("question");
     },
-    [onDepth, onFinished, showReveal],
+    [onDepth, onProgress, onFinished, showReveal],
   );
 
   // Start (or resume) the session once.

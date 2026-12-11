@@ -1,5 +1,5 @@
 import { MotionConfig, animate, useMotionValue } from "framer-motion";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { APP_NAME, pointsToDepth } from "@fathom/shared";
 import type { Category, FinishResponse, GameMode } from "@fathom/shared";
 import { DepthGauge, DepthPill } from "./components/DepthGauge";
@@ -47,6 +47,10 @@ export function App() {
   const [welcome, setWelcome] = useState(shouldWelcome);
   const [inBattle, setInBattle] = useState(false);
   const [partyDivers, setPartyDivers] = useState<GaugeDiver[]>([]);
+  // Daily ghosts: other finishers' per-question tiers, and how far you've got.
+  const [ghosts, setGhosts] = useState<{ date: string; list: Awaited<ReturnType<typeof api.dailyGhosts>>["ghosts"] } | null>(null);
+  const [progress, setProgress] = useState<{ done: number; points: number }>({ done: 0, points: 0 });
+  const ghostDate = useRef<string | null>(null);
   const roomCode = /^\/room\/([A-Za-z]{4})$/.exec(route)?.[1]?.toUpperCase();
   const soloMode = /^\/play\/(sprint|ladder|roulette|five)$/.exec(route)?.[1] as SoloMode | undefined;
   // One animated depth value drives the background, creatures, particles and gauge.
@@ -119,12 +123,17 @@ export function App() {
 
   const play = (mode: GameMode, category?: Category, date?: string) => {
     diveTo(0);
+    setGhosts(null);
+    ghostDate.current = null;
+    setProgress({ done: 0, points: 0 });
     setScreen({ name: "game", mode, category, date, key: Date.now() });
     navigate("/");
   };
 
   const goHome = () => {
     diveTo(0);
+    setGhosts(null);
+    ghostDate.current = null;
     setScreen({ name: "home" });
     navigate("/");
   };
@@ -133,6 +142,30 @@ export function App() {
   useEffect(() => {
     if (route !== "/") diveTo(0);
   }, [route, diveTo]);
+
+  /** Daily only: load the ghosts once, then move them as you finish each question. */
+  const onProgress = useCallback((done: number, points: number, date: string | null) => {
+    setProgress({ done, points });
+    if (!date || ghostDate.current === date) return;
+    ghostDate.current = date;
+    api
+      .dailyGhosts(date)
+      .then((g) => setGhosts({ date, list: g.ghosts }))
+      .catch(() => {});
+  }, []);
+
+  const dailyScreen = route === "/" && ((screen.name === "game" && screen.mode === "daily") || (screen.name === "end" && screen.result.mode === "daily"));
+  // Each ghost sits at the depth it reached after the questions you've finished (the end screen shows their final depth).
+  const ghostDivers: GaugeDiver[] =
+    dailyScreen && ghosts
+      ? ghosts.list.map((g, i) => {
+          const upTo = screen.name === "end" ? g.tiers.length : progress.done;
+          const pts = g.tiers.slice(0, upTo).reduce<number>((n, t) => n + (t ?? 0), 0);
+          return { id: g.key, name: g.friend ? `🐠 ${g.name}` : g.name, depth: pointsToDepth(pts), hue: (i * 47) % 360, look: g.look };
+        })
+      : [];
+  const myPoints = screen.name === "end" ? screen.result.totalPoints : progress.points;
+  const ghostRank = ghostDivers.length ? 1 + ghostDivers.filter((g) => g.depth > pointsToDepth(myPoints)).length : null;
 
   const atHome = route === "/" && screen.name === "home";
 
@@ -153,7 +186,7 @@ export function App() {
     <MotionConfig reducedMotion={settings.reducedMotion ? "always" : "never"}>
       <Ocean key={look.theme} depth={depth} theme={look.theme} />
       <Particles depth={depth} enabled={settings.particles && !settings.reducedMotion} />
-      {!inBattle && <DepthGauge depth={depth} others={roomCode ? partyDivers : []} />}
+      {!inBattle && <DepthGauge depth={depth} others={roomCode ? partyDivers : ghostDivers} />}
 
       <div className="topbar">
         {/* The one way home at the top (hidden on the home screen itself). */}
@@ -164,7 +197,7 @@ export function App() {
             </button>
           )}
         </div>
-        {inBattle ? <span /> : <DepthPill depth={depth} />}
+        {inBattle ? <span /> : <DepthPill depth={depth} rank={ghostRank ? { rank: ghostRank, of: ghostDivers.length + 1 } : undefined} />}
         <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
@@ -203,6 +236,7 @@ export function App() {
             category={screen.category}
             date={screen.date}
             onDepth={diveTo}
+            onProgress={screen.mode === "daily" ? onProgress : undefined}
             onFinished={onFinished}
             onQuit={goHome}
           />

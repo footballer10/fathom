@@ -55,10 +55,15 @@ export function DepthGauge({ depth, others = [] }: { depth: MotionValue<number>;
         ))}
         <motion.div className="gauge-fill" style={{ height: top }} />
       </div>
-      {others.map((o) => (
-        <div key={o.id} className="gauge-sub gauge-sub--other" style={{ top: pct(o.depth) }} title={`${o.name}: ${formatDepth(o.depth)}`}>
-          <SubRig look={o.look ?? {}} />
-          <span className="gauge-sub-name">{o.name}</span>
+      {groupDivers(others).map((g) => (
+        <div
+          key={g.key}
+          className="gauge-sub gauge-sub--other"
+          style={{ top: pct(g.depth) }}
+          title={g.members.map((o) => `${o.name}: ${formatDepth(o.depth)}`).join("\n")}
+        >
+          <SubRig look={g.members[0].look ?? {}} />
+          <span className="gauge-sub-name">{g.label}</span>
         </div>
       ))}
       <motion.div className="gauge-sub gauge-sub--you" style={{ top }}>
@@ -69,12 +74,40 @@ export function DepthGauge({ depth, others = [] }: { depth: MotionValue<number>;
   );
 }
 
+/**
+ * Divers within ~150 m of each other share one sub and one label ("Pip, Nemo"),
+ * so names never pile on top of each other. Groups are keyed by their first
+ * member, so they glide smoothly as depths change.
+ */
+function groupDivers(others: GaugeDiver[]) {
+  const sorted = [...others].sort((a, b) => a.depth - b.depth || a.id.localeCompare(b.id));
+  const groups: { key: string; depth: number; members: GaugeDiver[]; label: string }[] = [];
+  for (const o of sorted) {
+    const last = groups[groups.length - 1];
+    if (last && o.depth - last.members[last.members.length - 1].depth < 150) last.members.push(o);
+    else groups.push({ key: o.id, depth: o.depth, members: [o], label: "" });
+  }
+  for (const g of groups) {
+    g.depth = g.members.reduce((n, m) => n + m.depth, 0) / g.members.length;
+    const names = g.members.map((m) => m.name);
+    g.label = names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+  }
+  return groups;
+}
+
 /** Compact depth readout for phones, where the vertical gauge is hidden. */
-export function DepthPill({ depth }: { depth: MotionValue<number> }) {
+const ordinal = (n: number) => {
+  const teen = n % 100 >= 11 && n % 100 <= 13;
+  return `${n}${teen ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[n % 10] ?? "th"}`;
+};
+
+/** Compact depth readout for phones, where the vertical gauge is hidden. In the Daily, also your place among the ghost divers. */
+export function DepthPill({ depth, rank }: { depth: MotionValue<number>; rank?: { rank: number; of: number } }) {
   const { text, zone } = useDepthText(depth);
   return (
     <div className="depth-pill" aria-hidden="true">
-      <Submarine small /> {text} <span className="depth-pill-zone">· {zone}</span>
+      <Submarine small /> {text}{" "}
+      {rank ? <span className="depth-pill-zone">· {ordinal(rank.rank)} of {rank.of}</span> : <span className="depth-pill-zone">· {zone}</span>}
     </div>
   );
 }

@@ -176,6 +176,12 @@ export const api = {
   practiceGuess: (id: string, text: string, taken: string[] = [], confirm = false, runId?: string) =>
     call<PracticeGuess>("POST", "/api/practice/guess", { id, text, taken, confirm, runId }),
   practiceAnswers: (id: string) => call<{ answers: RevealAnswer[] }>("GET", `/api/practice/answers/${encodeURIComponent(id)}`),
+  /** Other players who finished today's Daily: per-question tiers only, for the ghost subs. */
+  dailyGhosts: (date: string) =>
+    call<{ date: string; total: number; ghosts: { key: string; name: string; friend: boolean; code: string | null; look: Look; tiers: (number | null)[] }[] }>(
+      "GET",
+      `/api/daily/ghosts?date=${encodeURIComponent(date)}`,
+    ),
   dailyTop: (date: string) =>
     call<{ date: string; divers: number; rows: { rank: number; nickname: string; depth: number; tiers: (number | null)[]; you: boolean; look?: Look; code?: string | null }[]; you: { rank: number; depth: number } | null }>(
       "GET",
